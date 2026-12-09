@@ -10,6 +10,7 @@ class BdixDhakaFlixPlugin: Plugin() {
         registerMainAPI(BdixDhakaFlix14Provider())
         registerMainAPI(BdixDhakaFlix7Provider())
         registerMainAPI(BdixDhakaFlix9Provider())
+        registerMainAPI(BdixDhakaFlix10Provider())
         registerMainAPI(BdixDhakaFlix12Provider())
     }
 }
