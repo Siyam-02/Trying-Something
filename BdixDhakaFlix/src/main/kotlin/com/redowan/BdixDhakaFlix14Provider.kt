@@ -7,7 +7,6 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
-import com.lagradost.cloudstream3.addTrailer
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.Score
@@ -301,15 +300,13 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank()) return@coroutineScope emptyList()
 
-        val payload = mapOf(
-            "action" to "get",
-            "search" to mapOf(
-                "href" to "/$srvName/",
-                "pattern" to buildSearchRegex(cleanQuery),
-                "ignorecase" to true
-            )
-        )
-        val body = AppUtils.toJson(payload).toRequestBody("application/json".toMediaType())
+        val escapedPattern = buildSearchRegex(cleanQuery)
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+
+        val body =
+            "{\"action\":\"get\",\"search\":{\"href\":\"/$srvName/\",\"pattern\":\"$escapedPattern\",\"ignorecase\":true}}"
+                .toRequestBody("application/json".toMediaType())
         val doc = try {
             app.post("$host/$srvName/", requestBody = body, timeout = 12).text
         } catch (_: Exception) {
@@ -428,10 +425,6 @@ open class BdixDhakaFlix14Provider : MainAPI() {
 
         val tmdbPoster = meta?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         val tmdbBackdrop = meta?.backdropPath?.let { "https://image.tmdb.org/t/p/w1280$it" }
-        val trailerKey = meta?.videos?.results?.firstOrNull { vid ->
-            vid.site.equals("YouTube", ignoreCase = true) &&
-                (vid.type.equals("Trailer", ignoreCase = true) || vid.type.equals("Teaser", ignoreCase = true))
-        }?.key
 
         val allImages = doc.select("td.fb-n > a[href~=(?i)\\.(png|jpe?g)]").map { it.attr("href") }
         val posterPath = allImages.find { img ->
@@ -496,7 +489,6 @@ open class BdixDhakaFlix14Provider : MainAPI() {
                 this.year = (meta?.firstAirDate ?: meta?.releaseDate)?.split("-")?.firstOrNull()?.toIntOrNull()
                 this.score = Score.from10(meta?.voteAverage)
                 this.recommendations = siblingRecs
-                trailerKey?.let { addTrailer("https://www.youtube.com/watch?v=$it") }
                 meta?.id?.let { addTMDbId(it.toString()) }
                 addActors(
                     meta?.credits?.cast?.map {
@@ -521,7 +513,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
             }
 
             val movieData = when {
-                variants.size > 1 -> AppUtils.toJson(variants)
+                variants.size > 1 -> variants.joinToString("|||") { "${it.label}:::${it.url}" }
                 variants.size == 1 -> variants.first().url
                 else -> {
                     val fallbackHref = tableHtml.selectFirst("td.fb-n > a[href~=(?i)\\.(mkv|mp4|avi|webm|m4v)]")
@@ -537,7 +529,6 @@ open class BdixDhakaFlix14Provider : MainAPI() {
                 this.year = meta?.releaseDate?.split("-")?.firstOrNull()?.toIntOrNull()
                 this.score = Score.from10(meta?.voteAverage)
                 this.recommendations = siblingRecs
-                trailerKey?.let { addTrailer("https://www.youtube.com/watch?v=$it") }
                 meta?.id?.let { addTMDbId(it.toString()) }
                 addActors(
                     meta?.credits?.cast?.map {
@@ -634,14 +625,13 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val variants = if (data.trim().startsWith("[")) {
-            try {
-                AppUtils.parseJson<List<VideoVariant>>(data)
-            } catch (_: Exception) {
-                listOf(VideoVariant(data, "Direct"))
+        val variants = data.split("|||").filter { it.isNotBlank() }.map { entry ->
+            if (entry.contains(":::")) {
+                val parts = entry.split(":::", limit = 2)
+                VideoVariant(url = parts[1], label = parts[0])
+            } else {
+                VideoVariant(url = entry, label = "Direct")
             }
-        } else {
-            listOf(VideoVariant(data, "Direct"))
         }
 
         variants.firstOrNull()?.url?.let { firstUrl ->
