@@ -54,10 +54,10 @@ class BdixDhakaFlixAllProvider : BdixDhakaFlix14Provider() {
     override suspend fun getMainPage(
         page: Int, request: MainPageRequest
     ): HomePageResponse = coroutineScope {
-        val pageSize = 20
+        val pageSize = 15
         val fullUrl = request.data
         val baseHost = hostFromUrl(fullUrl)
-        val doc = app.get(fullUrl).document
+        val doc = app.get(fullUrl, cacheTime = 15, timeout = 5).document
         val allRows = doc.select("tbody > tr:gt(1)").filter { row ->
             val href = row.selectFirst("td.fb-n > a")?.attr("href") ?: ""
             href.isNotBlank() && !videoRegex.containsMatchIn(href)
@@ -68,7 +68,7 @@ class BdixDhakaFlixAllProvider : BdixDhakaFlix14Provider() {
         }
         val pageRows = allRows.drop(fromIndex).take(pageSize)
         val home = pageRows.map { post ->
-            async { getPostResult(post, baseHost) }
+            async { getPostResult(post, baseHost, metadataTimeoutMs = 2000L) }
         }.awaitAll().filterNotNull()
         val hasNext = (fromIndex + pageSize) < allRows.size
         newHomePageResponse(request.name, home, hasNext)
@@ -76,13 +76,32 @@ class BdixDhakaFlixAllProvider : BdixDhakaFlix14Provider() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = coroutineScope {
         servers.map { (host, srv, tag) ->
-            async { searchSingleServer(host, srv, query, limit = 8, namePrefix = tag, skipMetadata = true) }
+            async {
+                searchSingleServer(
+                    host,
+                    srv,
+                    query,
+                    limit = 6,
+                    namePrefix = tag,
+                    skipMetadata = true
+                )
+            }
         }.awaitAll().flatten()
     }
 
     override suspend fun search(query: String): List<SearchResponse> = coroutineScope {
         servers.map { (host, srv, tag) ->
-            async { searchSingleServer(host, srv, query, limit = 15, namePrefix = tag, skipMetadata = false) }
+            async {
+                searchSingleServer(
+                    host,
+                    srv,
+                    query,
+                    limit = 8,
+                    namePrefix = tag,
+                    skipMetadata = false,
+                    enrichLimit = 4
+                )
+            }
         }.awaitAll().flatten()
     }
 }
