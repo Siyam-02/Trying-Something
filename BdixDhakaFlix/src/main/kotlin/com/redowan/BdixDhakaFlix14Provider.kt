@@ -29,7 +29,6 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.nodes.Element
@@ -37,7 +36,6 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Calendar
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 data class TmdbSearchResponse(val results: List<TmdbItem>?)
 data class TmdbItem(
@@ -50,7 +48,17 @@ data class TmdbItem(
     @JsonProperty("release_date") val releaseDate: String?,
     @JsonProperty("first_air_date") val firstAirDate: String?,
     @JsonProperty("vote_average") val voteAverage: Double?,
+    val videos: TmdbVideoResponse? = null,
     val credits: TmdbCreditsResponse? = null
+)
+
+data class TmdbVideoResponse(val results: List<TmdbVideo>?)
+data class TmdbVideo(val key: String?, val site: String?, val type: String?)
+data class TmdbCreditsResponse(val cast: List<TmdbCast>?)
+data class TmdbCast(
+    val name: String?,
+    @JsonProperty("profile_path") val profilePath: String?,
+    val character: String?
 )
 
 data class TmdbSeasonResponse(
@@ -62,13 +70,6 @@ data class TmdbEpisode(
     val name: String? = null,
     val overview: String? = null,
     @JsonProperty("still_path") val stillPath: String? = null
-)
-
-data class TmdbCreditsResponse(val cast: List<TmdbCast>?)
-data class TmdbCast(
-    val name: String?,
-    @JsonProperty("profile_path") val profilePath: String?,
-    val character: String?
 )
 
 data class VideoVariant(
@@ -84,13 +85,6 @@ data class RawEpisode(
 )
 
 open class BdixDhakaFlix14Provider : MainAPI() {
-    companion object {
-        private val tmdbCache = ConcurrentHashMap<String, TmdbItem>()
-        private val tmdbMisses = ConcurrentHashMap<String, Boolean>()
-        private val tmdbSeasonCache = ConcurrentHashMap<String, Map<Int, TmdbEpisode>>()
-        private val localPosterCache = ConcurrentHashMap<String, String>()
-    }
-
     override var mainUrl = "http://172.16.50.14"
     override var name = "(BDIX) DhakaFlix 14"
     override val hasMainPage = true
@@ -105,8 +99,6 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     open val year: Int = Calendar.getInstance().get(Calendar.YEAR)
     open val tvSeriesKeyword: List<String>? = listOf("KOREAN%20TV%20%26%20WEB%20Series", "TV-WEB-Series")
     open val serverName: String = "DHAKA-FLIX-14"
-
-    private val tmdbApiKey = "e6333b32409e02a4a6eba6fb7ff866bb"
 
     protected val videoRegex = Regex("""(?i)\.(mkv|mp4|avi|webm|m4v)$""")
     protected val subtitleRegex = Regex("""(?i)\.(srt|ass|ssa|vtt)$""")
@@ -135,19 +127,22 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     }
 
     private fun cleanTitle(title: String): String {
-        return title
+        val cleaned = title
             .replace(Regex("""^\d{1,3}\.\s*"""), "")
             .replace(Regex("""\s*[\[(][^)\]]*?(?:19|20)\d{2}[^)\]]*?[\])].*$"""), "")
             .replace(
                 Regex(
-                    """\s*[\[(](?:1080p|720p|480p|2160p|4K|WEB-DL|BluRay|HDRip|Dual Audio|Hindi|English|ESub).*?[\])]""",
+                    """\s*[\[(]\s*(?:TV|WEB|Anime|Cartoon|OVA|Series|Season\s*\d|S\d{1,2}|Complete|Mini|Dual|Multi|Hindi|English|Japanese|Korean|Bangla|ESub|Subbed|Dubbed|1080p|720p|480p|2160p|4K|BluRay|HDRip|WEB-DL|WEBRip|Uncut|Extended|Remastered|Director)[^)\]]*[\])]""",
                     RegexOption.IGNORE_CASE
                 ),
                 ""
             )
+            .replace(Regex("""\s+(?:1080p|720p|480p|2160p|4K)\b.*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*-\s*(?:The\s+Movie|Encore|Special|OVA|Complete)\s*$""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\s*-\s*"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
+        return cleaned.ifBlank { title.trim() }
     }
 
     private fun resolveOfficialTitle(meta: TmdbItem?, rawName: String): String {
@@ -159,7 +154,6 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     private fun parseEpisodeNumber(fileName: String): Int? {
         val match = episodeNumRegex.find(fileName) ?: return null
         val num = (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull() ?: return null
-        // Guard against matching 4-digit years like "Episode.2024" as an episode number
         return num.takeIf { it in 0..1899 }
     }
 
@@ -175,14 +169,6 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         }
     }
 
-    private fun getCachedMetadata(rawName: String, isTv: Boolean): TmdbItem? {
-        val clean = cleanTitle(rawName)
-        if (clean.isBlank()) return null
-        val type = if (isTv) "tv" else "movie"
-        val normalized = clean.lowercase()
-        return tmdbCache["$type|$normalized|full"] ?: tmdbCache["$type|$normalized|lite"]
-    }
-
     protected suspend fun getExternalMetadata(
         rawName: String,
         isTv: Boolean,
@@ -190,49 +176,20 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     ): TmdbItem? {
         val clean = cleanTitle(rawName)
         if (clean.isBlank()) return null
+        val releaseYear = extractYear(rawName)
         val type = if (isTv) "tv" else "movie"
-        val normalized = clean.lowercase()
-        val cacheKey = "$type|$normalized|${if (fullDetails) "full" else "lite"}"
-        val liteKey = "$type|$normalized|lite"
-        val missKey = "$type|$normalized"
-
-        tmdbCache[cacheKey]?.let { return it }
-        if (!fullDetails) {
-            tmdbCache["$type|$normalized|full"]?.let { return it }
-        }
-        if (tmdbMisses.containsKey(missKey)) return null
+        val apiKey = "e6333b32409e02a4a6eba6fb7ff866bb"
 
         return try {
-            if (fullDetails) {
-                val existingId = tmdbCache[liteKey]?.id
-                if (existingId != null) {
-                    val full = app.get(
-                        "https://api.themoviedb.org/3/$type/$existingId",
-                        params = mapOf(
-                            "api_key" to tmdbApiKey,
-                            "language" to "en-US",
-                            "append_to_response" to "credits"
-                        ),
-                        timeout = 4,
-                        cacheTime = 60
-                    ).parsed<TmdbItem>()
-                    if (tmdbCache.size > 500) tmdbCache.clear()
-                    tmdbCache[cacheKey] = full
-                    return full
-                }
-            }
-
-            val releaseYear = if (fullDetails && !isTv) extractYear(rawName) else null
-            var search = if (releaseYear != null) {
+            var search = if (!isTv && releaseYear != null) {
                 app.get(
                     "https://api.themoviedb.org/3/search/$type",
                     params = mapOf(
-                        "api_key" to tmdbApiKey,
-                        "language" to "en-US",
+                        "api_key" to apiKey,
                         "query" to clean,
                         "year" to releaseYear
                     ),
-                    timeout = 3,
+                    timeout = 10,
                     cacheTime = 60
                 ).parsed<TmdbSearchResponse>().results?.firstOrNull()
             } else null
@@ -241,37 +198,23 @@ open class BdixDhakaFlix14Provider : MainAPI() {
                 search = app.get(
                     "https://api.themoviedb.org/3/search/$type",
                     params = mapOf(
-                        "api_key" to tmdbApiKey,
-                        "language" to "en-US",
+                        "api_key" to apiKey,
                         "query" to clean
                     ),
-                    timeout = 3,
+                    timeout = 10,
                     cacheTime = 60
                 ).parsed<TmdbSearchResponse>().results?.firstOrNull()
             }
 
-            if (search == null) {
-                if (tmdbMisses.size > 500) tmdbMisses.clear()
-                tmdbMisses[missKey] = true
-                return null
-            }
-
-            if (tmdbCache.size > 500) tmdbCache.clear()
-            tmdbCache[liteKey] = search
-
-            if (fullDetails && search.id != null) {
-                val full = app.get(
+            if (fullDetails && search?.id != null) {
+                app.get(
                     "https://api.themoviedb.org/3/$type/${search.id}",
                     params = mapOf(
-                        "api_key" to tmdbApiKey,
-                        "language" to "en-US",
-                        "append_to_response" to "credits"
+                        "api_key" to apiKey,
+                        "append_to_response" to "videos,credits"
                     ),
-                    timeout = 4,
                     cacheTime = 60
                 ).parsed<TmdbItem>()
-                tmdbCache[cacheKey] = full
-                full
             } else {
                 search
             }
@@ -281,45 +224,36 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     }
 
     private suspend fun getTmdbSeasonEpisodes(tmdbId: Int, seasonNum: Int): Map<Int, TmdbEpisode> {
-        val key = "$tmdbId|$seasonNum"
-        tmdbSeasonCache[key]?.let { return it }
+        val apiKey = "e6333b32409e02a4a6eba6fb7ff866bb"
         return try {
             val season = app.get(
                 "https://api.themoviedb.org/3/tv/$tmdbId/season/$seasonNum",
                 params = mapOf(
-                    "api_key" to tmdbApiKey,
-                    "language" to "en-US"
+                    "api_key" to apiKey
                 ),
-                timeout = 3,
+                timeout = 10,
                 cacheTime = 60
             ).parsed<TmdbSeasonResponse>()
-            val episodeMap = season.episodes
+            season.episodes
                 ?.mapNotNull { ep -> ep.episodeNumber?.let { num -> num to ep } }
                 ?.toMap()
                 ?: emptyMap()
-            if (tmdbSeasonCache.size > 300) tmdbSeasonCache.clear()
-            tmdbSeasonCache[key] = episodeMap
-            episodeMap
         } catch (_: Exception) {
             emptyMap()
         }
     }
 
     protected suspend fun getLocalPoster(url: String): String? {
-        localPosterCache[url]?.let { return it }
         val baseHost = hostFromUrl(url)
         return try {
-            val doc = app.get(url, timeout = 2, cacheTime = 60).document
-            val allImages = doc.select("td.fb-n > a[href~=(?i)\\.(png|jpe?g)]").map { it.attr("href") }
+            val doc = app.get(url, cacheTime = 60).document
+            val allImages = doc.select("td.fb-n > a[href~=(?i)\\.(png|jpe?g|webp)]").map { it.attr("href") }
             val posterPath = allImages.find { img ->
                 val lower = img.lowercase()
                 lower.contains("a_al_") || lower.contains("a11") || lower.contains("poster") || lower.contains("folder")
             } ?: allImages.firstOrNull()
             if (posterPath != null) {
-                val resolved = if (posterPath.startsWith("http")) posterPath else baseHost + posterPath
-                if (localPosterCache.size > 500) localPosterCache.clear()
-                localPosterCache[url] = resolved
-                resolved
+                if (posterPath.startsWith("http")) posterPath else baseHost + posterPath
             } else null
         } catch (_: Exception) {
             null
@@ -329,13 +263,13 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     override suspend fun getMainPage(
         page: Int, request: MainPageRequest
     ): HomePageResponse = coroutineScope {
-        val pageSize = 15
+        val pageSize = 20
         var pathData = request.data
         val sortNewest = pathData.startsWith("recently-added:")
         val shuffleItems = pathData.startsWith("random:")
         pathData = pathData.removePrefix("recently-added:").removePrefix("random:")
 
-        val doc = app.get("$mainUrl/$serverName/$pathData", cacheTime = 15, timeout = 5).document
+        val doc = app.get("$mainUrl/$serverName/$pathData").document
         var allRows = doc.select("tbody > tr:gt(1)").filter { row ->
             val href = row.selectFirst("td.fb-n > a")?.attr("href") ?: ""
             href.isNotBlank() && !videoRegex.containsMatchIn(href)
@@ -356,7 +290,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
 
         val pageRows = allRows.drop(fromIndex).take(pageSize)
         val home = pageRows.map { post ->
-            async { getPostResult(post, mainUrl, metadataTimeoutMs = 2000L) }
+            async { getPostResult(post, mainUrl) }
         }.awaitAll().filterNotNull()
 
         val hasNext = !shuffleItems && (fromIndex + pageSize) < allRows.size
@@ -367,8 +301,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         post: Element,
         baseHost: String = mainUrl,
         namePrefix: String = "",
-        skipMetadata: Boolean = false,
-        metadataTimeoutMs: Long = 2000L
+        skipMetadata: Boolean = false
     ): SearchResponse? {
         val folderHtml = post.selectFirst("td.fb-n > a") ?: return null
         val rawName = folderHtml.text().trim()
@@ -380,12 +313,8 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         val tvType = detectTvType(url, isTv)
 
         if (skipMetadata) {
-            val cachedMeta = getCachedMetadata(rawName, isTv)
-            val resolvedTitle = resolveOfficialTitle(cachedMeta, rawName)
-            val displayName = if (namePrefix.isNotBlank()) "$namePrefix $resolvedTitle" else resolvedTitle
+            val displayName = if (namePrefix.isNotBlank()) "$namePrefix $rawName" else rawName
             return newAnimeSearchResponse(displayName, url, tvType) {
-                this.posterUrl = cachedMeta?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-                    ?: localPosterCache[url]
                 addDubStatus(
                     dubExist = rawName.contains("Dual", ignoreCase = true),
                     subExist = rawName.contains("ESub", ignoreCase = true)
@@ -393,22 +322,9 @@ open class BdixDhakaFlix14Provider : MainAPI() {
             }
         }
 
-        val cachedMeta = getCachedMetadata(rawName, isTv)
-        val enriched = if (cachedMeta == null) {
-            withTimeoutOrNull(metadataTimeoutMs) {
-                val fetched = getExternalMetadata(rawName, isTv)
-                val poster = fetched?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-                    ?: getLocalPoster(url)
-                Pair(fetched, poster)
-            }
-        } else null
-
-        val meta = cachedMeta ?: enriched?.first
-        val finalPoster = if (cachedMeta != null) {
-            cachedMeta.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" } ?: localPosterCache[url]
-        } else {
-            enriched?.second ?: localPosterCache[url]
-        }
+        val meta = getExternalMetadata(rawName, isTv)
+        val tmdbPoster = meta?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+        val finalPoster = tmdbPoster ?: getLocalPoster(url)
         val resolvedTitle = resolveOfficialTitle(meta, rawName)
         val displayName = if (namePrefix.isNotBlank()) "$namePrefix $resolvedTitle" else resolvedTitle
 
@@ -435,10 +351,9 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         host: String,
         srvName: String,
         query: String,
-        limit: Int = 20,
+        limit: Int = 30,
         namePrefix: String = "",
-        skipMetadata: Boolean = false,
-        enrichLimit: Int = 10
+        skipMetadata: Boolean = false
     ): List<SearchResponse> = coroutineScope {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank()) return@coroutineScope emptyList()
@@ -451,7 +366,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
             "{\"action\":\"get\",\"search\":{\"href\":\"/$srvName/\",\"pattern\":\"$escapedPattern\",\"ignorecase\":true}}"
                 .toRequestBody("application/json".toMediaType())
         val doc = try {
-            app.post("$host/$srvName/", requestBody = body, timeout = 4).text
+            app.post("$host/$srvName/", requestBody = body, timeout = 12).text
         } catch (_: Exception) {
             return@coroutineScope emptyList()
         }
@@ -468,7 +383,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
             }
             .take(limit)
 
-        folderResults.mapIndexed { index, post ->
+        folderResults.map { post ->
             async {
                 val href = post.href
                 val rawName = nameFromUrl(href)
@@ -477,37 +392,17 @@ open class BdixDhakaFlix14Provider : MainAPI() {
                 val tvType = detectTvType(url, isTv)
 
                 if (skipMetadata) {
-                    val cachedMeta = getCachedMetadata(rawName, isTv)
-                    val resolvedTitle = resolveOfficialTitle(cachedMeta, rawName)
-                    val displayName = if (namePrefix.isNotBlank()) "$namePrefix $resolvedTitle" else resolvedTitle
+                    val displayName = if (namePrefix.isNotBlank()) "$namePrefix $rawName" else rawName
                     newAnimeSearchResponse(displayName, url, tvType) {
-                        this.posterUrl = cachedMeta?.posterPath
-                            ?.let { "https://image.tmdb.org/t/p/w500$it" }
-                            ?: localPosterCache[url]
                         addDubStatus(
                             dubExist = rawName.contains("Dual", ignoreCase = true),
                             subExist = rawName.contains("ESub", ignoreCase = true)
                         )
                     }
                 } else {
-                    val cachedMeta = getCachedMetadata(rawName, isTv)
-                    val shouldEnrich = cachedMeta == null && index < enrichLimit
-                    val enriched = if (shouldEnrich) {
-                        withTimeoutOrNull(1800L) {
-                            val fetched = getExternalMetadata(rawName, isTv)
-                            val poster = fetched?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-                                ?: getLocalPoster(url)
-                            Pair(fetched, poster)
-                        }
-                    } else null
-
-                    val meta = cachedMeta ?: enriched?.first
-                    val finalPoster = if (cachedMeta != null) {
-                        cachedMeta.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-                            ?: localPosterCache[url]
-                    } else {
-                        enriched?.second ?: localPosterCache[url]
-                    }
+                    val meta = getExternalMetadata(rawName, isTv)
+                    val tmdbPoster = meta?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+                    val finalPoster = tmdbPoster ?: getLocalPoster(url)
                     val resolvedTitle = resolveOfficialTitle(meta, rawName)
                     val displayName = if (namePrefix.isNotBlank()) "$namePrefix $resolvedTitle" else resolvedTitle
 
@@ -529,14 +424,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        return searchSingleServer(
-            mainUrl,
-            serverName,
-            query,
-            limit = 20,
-            skipMetadata = false,
-            enrichLimit = 10
-        )
+        return searchSingleServer(mainUrl, serverName, query, limit = 30, skipMetadata = false)
     }
 
     private val nameRegex = Regex(""".*/([^/]+)(?:/[^/]*)*$""")
@@ -553,34 +441,32 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     }
 
     private suspend fun getSiblingRecommendations(url: String, currentTitle: String): List<SearchResponse> {
-        return withTimeoutOrNull(1500L) {
-            try {
-                val trimmed = url.trimEnd('/')
-                val lastSlash = trimmed.lastIndexOf('/')
-                if (lastSlash <= 8) return@withTimeoutOrNull emptyList()
-                val parentUrl = trimmed.substring(0, lastSlash + 1)
-                val baseHost = hostFromUrl(url)
+        return try {
+            val trimmed = url.trimEnd('/')
+            val lastSlash = trimmed.lastIndexOf('/')
+            if (lastSlash <= 8) return emptyList()
+            val parentUrl = trimmed.substring(0, lastSlash + 1)
+            val baseHost = hostFromUrl(url)
 
-                val parentDoc = app.get(parentUrl, cacheTime = 60, timeout = 2).document
-                val siblings = parentDoc.select("tbody > tr:gt(1)").filter { row ->
-                    val a = row.selectFirst("td.fb-n > a")
-                    val title = a?.text()?.trim() ?: ""
-                    val href = a?.attr("href") ?: ""
-                    title.isNotBlank() &&
-                        !title.equals(currentTitle, ignoreCase = true) &&
-                        href.isNotBlank() &&
-                        !videoRegex.containsMatchIn(href)
-                }.shuffled().take(8)
+            val parentDoc = app.get(parentUrl, cacheTime = 60).document
+            val siblings = parentDoc.select("tbody > tr:gt(1)").filter { row ->
+                val a = row.selectFirst("td.fb-n > a")
+                val title = a?.text()?.trim() ?: ""
+                val href = a?.attr("href") ?: ""
+                title.isNotBlank() &&
+                    !title.equals(currentTitle, ignoreCase = true) &&
+                    href.isNotBlank() &&
+                    !videoRegex.containsMatchIn(href)
+            }.shuffled().take(8)
 
-                coroutineScope {
-                    siblings.map { row ->
-                        async { getPostResult(row, baseHost, skipMetadata = true) }
-                    }.awaitAll().filterNotNull()
-                }
-            } catch (_: Exception) {
-                emptyList()
+            coroutineScope {
+                siblings.map { row ->
+                    async { getPostResult(row, baseHost, skipMetadata = true) }
+                }.awaitAll().filterNotNull()
             }
-        } ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     override suspend fun load(url: String): LoadResponse = coroutineScope {
@@ -589,7 +475,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         val isTv = containsAnyLoop(url, tvSeriesKeyword)
         val tvType = detectTvType(url, isTv)
 
-        val docDeferred = async { app.get(url, timeout = 5).document }
+        val docDeferred = async { app.get(url).document }
         val metaDeferred = async { getExternalMetadata(rawName, isTv, fullDetails = true) }
         val recsDeferred = async { getSiblingRecommendations(url, rawName) }
 
@@ -601,17 +487,14 @@ open class BdixDhakaFlix14Provider : MainAPI() {
         val tmdbPoster = meta?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         val tmdbBackdrop = meta?.backdropPath?.let { "https://image.tmdb.org/t/p/w1280$it" }
 
-        val allImages = doc.select("td.fb-n > a[href~=(?i)\\.(png|jpe?g)]").map { it.attr("href") }
+        val allImages = doc.select("td.fb-n > a[href~=(?i)\\.(png|jpe?g|webp)]").map { it.attr("href") }
         val posterPath = allImages.find { img ->
             val lower = img.lowercase()
             lower.contains("a_al_") || lower.contains("a11") || lower.contains("poster") || lower.contains("folder")
         } ?: allImages.firstOrNull()
 
         val localPoster = if (posterPath != null) {
-            val resolved = if (posterPath.startsWith("http")) posterPath else baseHost + posterPath
-            if (localPosterCache.size > 500) localPosterCache.clear()
-            localPosterCache[url] = resolved
-            resolved
+            if (posterPath.startsWith("http")) posterPath else baseHost + posterPath
         } else null
         val finalPoster = tmdbPoster ?: localPoster
 
@@ -655,11 +538,9 @@ open class BdixDhakaFlix14Provider : MainAPI() {
             val tmdbId = meta?.id
             val tmdbEpisodesBySeason: Map<Int, Map<Int, TmdbEpisode>> =
                 if (tmdbId != null && neededSeasons.isNotEmpty()) {
-                    withTimeoutOrNull(2500L) {
-                        neededSeasons.map { sNum ->
-                            async { sNum to getTmdbSeasonEpisodes(tmdbId, sNum) }
-                        }.awaitAll().toMap()
-                    } ?: emptyMap()
+                    neededSeasons.map { sNum ->
+                        async { sNum to getTmdbSeasonEpisodes(tmdbId, sNum) }
+                    }.awaitAll().toMap()
                 } else {
                     emptyMap()
                 }
@@ -671,7 +552,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
                 val epThumb = tmdbEp?.stillPath?.let { "https://image.tmdb.org/t/p/w500$it" }
                 val epDescription = if (officialEpName != null) {
                     listOfNotNull(
-                        tmdbEp.overview?.takeIf { it.isNotBlank() },
+                        tmdbEp?.overview?.takeIf { it.isNotBlank() },
                         "File: ${raw.rawName}"
                     ).joinToString("\n\n")
                 } else {
@@ -750,7 +631,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
     private suspend fun seasonExtractorRaw(url: String, seasonNum: Int): List<RawEpisode> {
         val baseHost = hostFromUrl(url)
         val doc = try {
-            app.get(url, timeout = 4).document
+            app.get(url).document
         } catch (_: Exception) {
             return emptyList()
         }
@@ -794,7 +675,7 @@ open class BdixDhakaFlix14Provider : MainAPI() {
                 StandardCharsets.UTF_8.toString()
             ).substringBeforeLast('.')
 
-            val doc = app.get(folderUrl, cacheTime = 60, timeout = 2).document
+            val doc = app.get(folderUrl, cacheTime = 60).document
             val rows = doc.select("tbody > tr:gt(1)")
             val videoCount = rows.count { row ->
                 val href = row.selectFirst("td.fb-n > a")?.attr("href") ?: ""
