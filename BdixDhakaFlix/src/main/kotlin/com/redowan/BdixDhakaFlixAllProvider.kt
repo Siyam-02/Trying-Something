@@ -54,10 +54,10 @@ class BdixDhakaFlixAllProvider : BdixDhakaFlix14Provider() {
     override suspend fun getMainPage(
         page: Int, request: MainPageRequest
     ): HomePageResponse = coroutineScope {
-        val pageSize = 15
+        val pageSize = 12
         val fullUrl = request.data
         val baseHost = hostFromUrl(fullUrl)
-        val doc = app.get(fullUrl, cacheTime = 15, timeout = 5).document
+        val doc = app.get(fullUrl, cacheTime = 15, timeout = 8).document
         val allRows = doc.select("tbody > tr:gt(1)").filter { row ->
             val href = row.selectFirst("td.fb-n > a")?.attr("href") ?: ""
             href.isNotBlank() && !videoRegex.containsMatchIn(href)
@@ -68,7 +68,7 @@ class BdixDhakaFlixAllProvider : BdixDhakaFlix14Provider() {
         }
         val pageRows = allRows.drop(fromIndex).take(pageSize)
         val home = pageRows.map { post ->
-            async { getPostResult(post, baseHost, metadataTimeoutMs = 2000L) }
+            async { getPostResult(post, baseHost) }
         }.awaitAll().filterNotNull()
         val hasNext = (fromIndex + pageSize) < allRows.size
         newHomePageResponse(request.name, home, hasNext)
@@ -96,10 +96,10 @@ class BdixDhakaFlixAllProvider : BdixDhakaFlix14Provider() {
                     host,
                     srv,
                     query,
-                    limit = 8,
+                    limit = 10,
                     namePrefix = tag,
                     skipMetadata = false,
-                    enrichLimit = 4
+                    enrichLimit = 10
                 )
             }
         }.awaitAll().flatten()
